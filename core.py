@@ -313,19 +313,24 @@ async def download_video(url,cmd, name):
 
 async def send_doc(bot: Client, m: Message,cc,ka,cc1,prog,count,name):
     reply = await m.reply_text(f"Uploading » `{name}`")
-    time.sleep(1)
+    await asyncio.sleep(1)
     start_time = time.time()
     await m.reply_document(ka,caption=cc1)
     count+=1
     await reply.delete (True)
-    time.sleep(1)
+    await asyncio.sleep(1)
     os.remove(ka)
-    time.sleep(3) 
+    await asyncio.sleep(3) 
 
 
 async def send_vid(bot: Client, m: Message,cc,filename,thumb,name,prog):
     
-    subprocess.run(f'ffmpeg -i "{filename}" -ss 00:00:12 -vframes 1 "{filename}.jpg"', shell=True)
+    thumb_process = await asyncio.create_subprocess_shell(
+        f'ffmpeg -y -i "{filename}" -ss 00:00:12 -vframes 1 "{filename}.jpg"',
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await thumb_process.wait()
     await prog.delete (True)
     reply = await m.reply_text(f"**Uploading ...** - `{name}`")
     try:
@@ -391,50 +396,74 @@ async def download_and_send_video(url, name, chat_id, bot, log_channel_id, accep
 
 
 
-async def download_video(url,cmd, name):
-    download_cmd = f'{cmd} -R infinite --fragment-retries 25 --socket-timeout 50 --external-downloader aria2c --downloader-args "aria2c: -x 16 -j 32" --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36"'
-    global failed_counter   
-    print(download_cmd)
-    logging.info(download_cmd)
-    k = subprocess.run(download_cmd, shell=True)
-    if "visionias" in cmd and k.returncode != 0 and failed_counter <= 10:
-        failed_counter += 1
+async def download_video(url, cmd, name):
+    """Download media without blocking the event loop; propagate failed downloads."""
+    global failed_counter
+    download_cmd = (
+        f'{cmd} -R 25 --fragment-retries 25 --socket-timeout 50 '
+        '--external-downloader aria2c --downloader-args "aria2c: -x 16 -j 32" '
+        '--user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36"'
+    )
+    logging.info("Starting media download: %s", download_cmd)
+    max_attempts = 11 if ("visionias" in cmd or "penpencilvod" in cmd) else 1
+    for attempt in range(max_attempts):
+        process = await asyncio.create_subprocess_shell(
+            download_cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = await process.communicate()
+        except asyncio.CancelledError:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                await asyncio.wait_for(process.wait(), timeout=5)
+            except (ProcessLookupError, asyncio.TimeoutError):
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise
+        if process.returncode == 0:
+            break
+        error_tail = (stderr or b"").decode("utf-8", "replace")[-1200:]
+        logging.error("Downloader exited with code %s: %s", process.returncode, error_tail)
+        if attempt + 1 >= max_attempts:
+            failed_counter = 0
+            raise RuntimeError(f"Downloader failed (exit {process.returncode}): {error_tail[-500:]}")
+        failed_counter = attempt + 1
         await asyncio.sleep(5)
-        await download_video(url, cmd, name)
     failed_counter = 0
-    try:
-        if os.path.isfile(name):
-            return name
-        elif os.path.isfile(f"{name}.webm"):
-            return f"{name}.webm"
-        name = name.split(".")[0]
-        if os.path.isfile(f"{name}.mkv"):
-            return f"{name}.mkv"
-        elif os.path.isfile(f"{name}.mp4"):
-            return f"{name}.mp4"
-        elif os.path.isfile(f"{name}.mp4.webm"):
-            return f"{name}.mp4.webm"
-
-        return name
-    except FileNotFoundError as exc:
-        return os.path.isfile.splitext[0] + "." + "mp4"
+    base = name.rsplit(".", 1)[0] if "." in name else name
+    candidates = (name, f"{name}.webm", f"{base}.mkv", f"{base}.mp4", f"{name}.mp4.webm")
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            return candidate
+    raise FileNotFoundError(f"Download command completed but output file was not found for: {name}")
 
 
 async def send_doc(bot: Client, m: Message,cc,ka,cc1,prog,count,name):
     reply = await m.reply_text(f"Uploading » `{name}`")
-    time.sleep(1)
+    await asyncio.sleep(1)
     start_time = time.time()
     await m.reply_document(ka,caption=cc1)
     count+=1
     await reply.delete (True)
-    time.sleep(1)
+    await asyncio.sleep(1)
     os.remove(ka)
-    time.sleep(3) 
+    await asyncio.sleep(3) 
 
 
 async def send_vid(bot: Client, m: Message,cc,filename,thumb,name,prog):
     
-    subprocess.run(f'ffmpeg -i "{filename}" -ss 00:00:12 -vframes 1 "{filename}.jpg"', shell=True)
+    thumb_process = await asyncio.create_subprocess_shell(
+        f'ffmpeg -y -i "{filename}" -ss 00:00:12 -vframes 1 "{filename}.jpg"',
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await thumb_process.wait()
     await prog.delete (True)
     reply = await m.reply_text(f"**⥣ Uploading...** » `{name}`")
     try:

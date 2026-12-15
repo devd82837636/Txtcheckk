@@ -380,7 +380,13 @@ async def txt_handler(bot: Client, m: Message):
     
     editable = await m.reply_text(f"**🔹Hi I am Poweful TXT Downloader📥 Bot.**\n🔹**Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
+    if not input.document or not (input.document.file_name or "").lower().endswith(".txt"):
+        await input.reply_text("⚠️ Please .txt file document ke roop mein bhejein.")
+        return
     x = await input.download()
+    if not x or not os.path.isfile(x):
+        await input.reply_text("⚠️ TXT file download nahi ho payi. Dobara bhejein.")
+        return
     await input.delete(True)
     file_name, ext = os.path.splitext(os.path.basename(x))
     credit = f"𝗦𝗣𝗜𝗗𝗬™"
@@ -388,10 +394,17 @@ async def txt_handler(bot: Client, m: Message):
     try:    
         with open(x, "r") as f:
             content = f.read()
-        content = content.split("\n")
+        content = content.splitlines()
         links = []
-        for i in content:
-            links.append(i.split("://", 1))
+        for line in content:
+            line = line.strip()
+            if not line or "://" not in line:
+                continue
+            title, link = line.split("://", 1)
+            if title.strip() and link.strip():
+                links.append([title.strip(), link.strip()])
+        if not links:
+            raise ValueError("TXT file mein koi valid URL nahi mila. Har line ka format Title: https://... hona chahiye.")
         os.remove(x)
     except:
         await m.reply_text("Invalid file input.")
@@ -496,7 +509,7 @@ async def txt_handler(bot: Client, m: Message):
     else:
         thumb == "no"
 
-    count =int(raw_text)    
+    count = arg    
     try:
         for i in range(arg-1, len(links)):
 
@@ -885,6 +898,7 @@ async def txt_handler(bot: Client, m: Message):
                     await asyncio.sleep(1)
 
             except Exception as e:
+                logging.exception("Per-link processing failed in %s", __name__)
                 await m.reply_text(
                     f"⌘ 𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝𝐢𝐧𝐠 𝐈𝐧𝐭𝐞𝐫𝐮𝐩𝐭𝐞𝐝 ❌ \n\n⌘ 𝐍𝐚𝐦𝐞 » {name}\n⌘ 𝐋𝐢𝐧𝐤 » `{url}`"
                 )
@@ -901,7 +915,13 @@ async def txt_handler(bot: Client, m: Message):
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**📁Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
+    if not input.document or not (input.document.file_name or "").lower().endswith(".txt"):
+        await input.reply_text("⚠️ Please .txt file document ke roop mein bhejein.")
+        return
     x = await input.download()
+    if not x or not os.path.isfile(x):
+        await input.reply_text("⚠️ TXT file download nahi ho payi. Dobara bhejein.")
+        return
     await input.delete(True)
     file_name, ext = os.path.splitext(os.path.basename(x))
     credit = f"𝗦𝗣𝗜𝗗𝗬™🇮🇳"
@@ -909,10 +929,17 @@ async def txt_handler(bot: Client, m: Message):
     try:    
         with open(x, "r") as f:
             content = f.read()
-        content = content.split("\n")
+        content = content.splitlines()
         links = []
-        for i in content:
-            links.append(i.split("://", 1))
+        for line in content:
+            line = line.strip()
+            if not line or "://" not in line:
+                continue
+            title, link = line.split("://", 1)
+            if title.strip() and link.strip():
+                links.append([title.strip(), link.strip()])
+        if not links:
+            raise ValueError("TXT file mein koi valid URL nahi mila. Har line ka format Title: https://... hona chahiye.")
         os.remove(x)
     except:
         await m.reply_text("Invalid file input.")
@@ -981,7 +1008,7 @@ async def txt_handler(bot: Client, m: Message):
     else:
         thumb == "no"
 
-    count =int(raw_text)    
+    count = arg    
     try:
         for i in range(arg-1, len(links)):
 
@@ -1132,13 +1159,16 @@ async def txt_handler(bot: Client, m: Message):
                     await asyncio.sleep(1)
 
             except Exception as e:
+                logging.exception("Per-link processing failed in %s", __name__)
                 await m.reply_text(
                     f"⌘ 𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝𝐢𝐧𝐠 𝐈𝐧𝐭𝐞𝐫𝐮𝐩𝐭𝐞𝐝\n\n⌘ 𝐍𝐚𝐦𝐞 » {name}\n⌘ 𝐋𝐢𝐧𝐤 » `{url}`"
                 )
                 continue
 
     except Exception as e:
-        await m.reply_text(e)
+        logging.exception("TXT upload workflow failed")
+        await m.reply_text(f"⚠️ TXT workflow failed: `{type(e).__name__}`. Render logs mein traceback dekhein.")
+        return
     await m.reply_text("🔰Done🔰")
 
 # Ankitshakya
@@ -1148,17 +1178,30 @@ async def txt_handler(bot: Client, m: Message):
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**🔹Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
+    if not input.document or not (input.document.file_name or "").lower().endswith(".txt"):
+        await input.reply_text("⚠️ Please .txt file document ke roop mein bhejein.")
+        return
     x = await input.download()
+    if not x or not os.path.isfile(x):
+        await input.reply_text("⚠️ TXT file download nahi ho payi. Dobara bhejein.")
+        return
     await input.delete(True)
     file_name, ext = os.path.splitext(os.path.basename(x))
     credit = f"𝗦𝗣𝗜𝗗𝗬™🇮🇳"
     try:    
         with open(x, "r") as f:
             content = f.read()
-        content = content.split("\n")
+        content = content.splitlines()
         links = []
-        for i in content:
-            links.append(i.split("://", 1))
+        for line in content:
+            line = line.strip()
+            if not line or "://" not in line:
+                continue
+            title, link = line.split("://", 1)
+            if title.strip() and link.strip():
+                links.append([title.strip(), link.strip()])
+        if not links:
+            raise ValueError("TXT file mein koi valid URL nahi mila. Har line ka format Title: https://... hona chahiye.")
         os.remove(x)
     except:
         await m.reply_text("Invalid file input.")
@@ -1226,7 +1269,7 @@ async def txt_handler(bot: Client, m: Message):
     else:
         thumb == "no"
 
-    count =int(raw_text)    
+    count = arg    
     try:
         for i in range(arg-1, len(links)):
 
@@ -1396,13 +1439,16 @@ async def txt_handler(bot: Client, m: Message):
                     await asyncio.sleep(1)
 
             except Exception as e:
+                logging.exception("Per-link processing failed in %s", __name__)
                 await m.reply_text(
                     f"⌘ 𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝𝐢𝐧𝐠 𝐈𝐧𝐭𝐞𝐫𝐮𝐩𝐭𝐞𝐝\n\n⌘ 𝐍𝐚𝐦𝐞 » {name}\n⌘ 𝐋𝐢𝐧𝐤 » `{url}`"
                 )
                 continue
 
     except Exception as e:
-        await m.reply_text(e)
+        logging.exception("TXT upload workflow failed")
+        await m.reply_text(f"⚠️ TXT workflow failed: `{type(e).__name__}`. Render logs mein traceback dekhein.")
+        return
     await m.reply_text("🔰Done🔰")
     await m.reply_text("✨Thankyou For Choosing")
 
@@ -1413,17 +1459,30 @@ async def txt_handler(bot: Client, m: Message):
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**🔹Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
+    if not input.document or not (input.document.file_name or "").lower().endswith(".txt"):
+        await input.reply_text("⚠️ Please .txt file document ke roop mein bhejein.")
+        return
     x = await input.download()
+    if not x or not os.path.isfile(x):
+        await input.reply_text("⚠️ TXT file download nahi ho payi. Dobara bhejein.")
+        return
     await input.delete(True)
     file_name, ext = os.path.splitext(os.path.basename(x))
     credit = f"𝗦𝗣𝗜𝗗𝗬™🇮🇳"
     try:    
         with open(x, "r") as f:
             content = f.read()
-        content = content.split("\n")
+        content = content.splitlines()
         links = []
-        for i in content:
-            links.append(i.split("://", 1))
+        for line in content:
+            line = line.strip()
+            if not line or "://" not in line:
+                continue
+            title, link = line.split("://", 1)
+            if title.strip() and link.strip():
+                links.append([title.strip(), link.strip()])
+        if not links:
+            raise ValueError("TXT file mein koi valid URL nahi mila. Har line ka format Title: https://... hona chahiye.")
         os.remove(x)
     except:
         await m.reply_text("Invalid file input.")
@@ -1500,7 +1559,7 @@ async def txt_handler(bot: Client, m: Message):
     else:
         thumb == "no"
 
-    count =int(raw_text)    
+    count = arg    
     try:
         for i in range(arg-1, len(links)):
 
@@ -1658,13 +1717,16 @@ async def txt_handler(bot: Client, m: Message):
                     await asyncio.sleep(1)
 
             except Exception as e:
+                logging.exception("Per-link processing failed in %s", __name__)
                 await m.reply_text(
                     f"⌘ 𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝𝐢𝐧𝐠 𝐈𝐧𝐭𝐞𝐫𝐮𝐩𝐭𝐞𝐝\n\n⌘ 𝐍𝐚𝐦𝐞 » {name}\n⌘ 𝐋𝐢𝐧𝐤 » `{url}`"
                 )
                 continue
 
     except Exception as e:
-        await m.reply_text(e)
+        logging.exception("TXT upload workflow failed")
+        await m.reply_text(f"⚠️ TXT workflow failed: `{type(e).__name__}`. Render logs mein traceback dekhein.")
+        return
     await m.reply_text("🔰Done🔰")
     await m.reply_text("✨Thankyou For Choosing")
 
@@ -1674,17 +1736,30 @@ async def txt_handler(bot: Client, m: Message):
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**🔹Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
+    if not input.document or not (input.document.file_name or "").lower().endswith(".txt"):
+        await input.reply_text("⚠️ Please .txt file document ke roop mein bhejein.")
+        return
     x = await input.download()
+    if not x or not os.path.isfile(x):
+        await input.reply_text("⚠️ TXT file download nahi ho payi. Dobara bhejein.")
+        return
     await input.delete(True)
     file_name, ext = os.path.splitext(os.path.basename(x))
     credit = f"𝗦𝗣𝗜𝗗𝗬™🇮🇳"
     try:    
         with open(x, "r") as f:
             content = f.read()
-        content = content.split("\n")
+        content = content.splitlines()
         links = []
-        for i in content:
-            links.append(i.split("://", 1))
+        for line in content:
+            line = line.strip()
+            if not line or "://" not in line:
+                continue
+            title, link = line.split("://", 1)
+            if title.strip() and link.strip():
+                links.append([title.strip(), link.strip()])
+        if not links:
+            raise ValueError("TXT file mein koi valid URL nahi mila. Har line ka format Title: https://... hona chahiye.")
         os.remove(x)
     except:
         await m.reply_text("Invalid file input.")
@@ -1753,7 +1828,7 @@ async def txt_handler(bot: Client, m: Message):
     else:
         thumb == "no"
 
-    count =int(raw_text)    
+    count = arg    
     try:
         for i in range(arg-1, len(links)):
 
@@ -1920,13 +1995,16 @@ async def txt_handler(bot: Client, m: Message):
                     await asyncio.sleep(1)
 
             except Exception as e:
+                logging.exception("Per-link processing failed in %s", __name__)
                 await m.reply_text(
                     f"⌘ 𝐃𝐨𝐰𝐧𝐥𝐨𝐚𝐝𝐢𝐧𝐠 𝐈𝐧𝐭𝐞𝐫𝐮𝐩𝐭𝐞𝐝\n\n⌘ 𝐍𝐚𝐦𝐞 » {name}\n⌘ 𝐋𝐢𝐧𝐤 » `{url}`"
                 )
                 continue
 
     except Exception as e:
-        await m.reply_text(e)
+        logging.exception("TXT upload workflow failed")
+        await m.reply_text(f"⚠️ TXT workflow failed: `{type(e).__name__}`. Render logs mein traceback dekhein.")
+        return
     await m.reply_text("🔰Done🔰")
     await m.reply_text("✨Thankyou For Choosing")
 

@@ -106,3 +106,12 @@ This project is open source — you're welcome to change or enhance it after for
   <img src="https://img.shields.io/github/stars/popeye68/TXT-TO-VIDEO?style=social">
   <img src="https://img.shields.io/github/forks/popeye68/TXT-TO-VIDEO?style=social">
 </p>
+
+
+## Final stability fixes
+- TXT handlers now reject non-TXT uploads and ignore blank/malformed lines.
+- The selected starting link number is reused consistently (no second invalid integer parse).
+- The active downloader uses an asyncio subprocess, supports cancellation, checks its exit code, and verifies the output file exists.
+- Per-link and workflow failures are logged with tracebacks.
+- Configure `ADMIN_IDS` and optionally `UPDATE_CHAT_ID` for deployment announcements. Configure `DEPLOY_VERSION` when your host does not provide `RENDER_GIT_COMMIT`.
+- `/update` sends an announcement; code deployment itself is performed by GitHub/Render auto-deploy.
