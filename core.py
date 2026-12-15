@@ -5,7 +5,6 @@ import datetime
 import asyncio
 import logging
 import subprocess
-import signal
 import requests
 import aiohttp
 import aiofiles
@@ -48,12 +47,10 @@ def pull_run(work, cmds):
 
 
 async def aio(url, name):
-    """Download file via aiohttp. Returns path."""
     return await download(url, name)
 
 
 async def download(url, name):
-    """Download file via aiohttp, returns path."""
     ka = f"{name}.pdf"
     async with aiohttp.ClientSession() as session:
         async with session.get(url) as resp:
@@ -64,7 +61,6 @@ async def download(url, name):
 
 
 def download_html_file(url, filename):
-    """Synchronous download for .ws HTML files. Returns path or None."""
     try:
         r = requests.get(url, allow_redirects=True, timeout=60)
         if r.status_code == 200:
@@ -208,58 +204,41 @@ def save_to_file(video_links, channel_name):
     return filename
 
 
-async def _run_capture(command):
-    """Run a shell command WITHOUT blocking the event loop. Returns (returncode, stderr_tail)."""
-    process = await asyncio.create_subprocess_shell(
-        command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = await process.communicate()
-    except asyncio.CancelledError:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except (ProcessLookupError, asyncio.TimeoutError):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        raise
-    tail = (stderr or b"").decode("utf-8", "replace")[-800:]
-    return process.returncode, tail
-
-
 async def download_video(url, cmd, name):
-    """Download via yt-dlp (aria2c first, plain yt-dlp as fallback). Raises with the real error."""
-    base_cmd = f'{cmd} -R 25 --fragment-retries 25 --socket-timeout 50'
-    attempts = [
-        base_cmd + ' --external-downloader aria2c --downloader-args "aria2c: -x 8 -j 8"',
-        base_cmd,
-    ]
-    last_err = ""
-    for command in attempts:
-        logging.info("Starting media download: %s", command)
-        code, tail = await _run_capture(command)
-        if code == 0:
-            break
-        last_err = tail
-        logging.error("Downloader exited with code %s: %s", code, tail)
-    else:
-        raise RuntimeError(last_err.strip().splitlines()[-1] if last_err.strip() else "downloader failed")
+    """Download via yt-dlp + aria2c. Retries on failure. Returns path or None."""
+    global failed_counter
+    download_cmd = (
+        f'{cmd} -R 25 --fragment-retries 25 '
+        f'--external-downloader aria2c '
+        f'--downloader-args "aria2c: -x 16 -j 32" '
+        f'--socket-timeout 50'
+    )
+    logging.info(f"download_video cmd: {download_cmd}")
+    result = subprocess.run(download_cmd, shell=True)
+    logging.info(f"download_video returncode: {result.returncode}")
 
+    if result.returncode != 0 and failed_counter < MAX_RETRIES:
+        failed_counter += 1
+        await asyncio.sleep(5)
+        return await download_video(url, cmd, name)
+
+    failed_counter = 0
+
+    candidates = [name, f"{name}.webm", f"{name}.mkv", f"{name}.mp4", f"{name}.mp4.webm"]
     base = name.split(".")[0]
-    for candidate in (name, f"{name}.mp4", f"{name}.mkv", f"{name}.webm", f"{name}.mp4.webm",
-                      f"{base}.mkv", f"{base}.mp4", f"{base}.webm"):
+    candidates += [f"{base}.mkv", f"{base}.mp4", f"{base}.webm"]
+
+    for candidate in candidates:
         if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            logging.info(f"download_video: found {candidate}")
             return candidate
-    raise FileNotFoundError(f"Download finished but output file not found for: {name}")
+
+    logging.error(f"download_video: no file found for name={name}")
+    return None
 
 
 async def send_doc(bot: Client, m: Message, cc, ka, cc1, prog, count, name):
-    reply = await m.reply_text(f"Uploading » `{name}`")
+    reply = await m.reply_text(f"📤 Uploading » {name}")
     await asyncio.sleep(1)
     try:
         await m.reply_document(ka, caption=cc1)
@@ -277,15 +256,43 @@ async def send_doc(bot: Client, m: Message, cc, ka, cc1, prog, count, name):
 
 
 async def send_vid(bot: Client, m: Message, cc, filename, thumb, name, prog):
-    """Generate thumbnail, upload video, cleanup."""
-    thumb_path = f"{filename}.jpg"
-    await _run_capture(f'ffmpeg -y -i "{filename}" -ss 00:00:12 -vframes 1 "{thumb_path}"')
-    try:
-        await prog.delete(True)
-    except Exception:
-        pass
+    """Generate thumbnail, upload video, cleanup. Reuses prog message for status."""
+    if not filename or not os.path.exists(filename):
+        logging.error(f"send_vid: file not found: {filename!r}")
+        try:
+            await prog.edit_text(f"⚠️ Download complete nahi hua, file nahi mili: {name}")
+        except Exception:
+            pass
+        return
 
-    reply = await m.reply_text(f"Uploading » `{name}`")
+    file_size = os.path.getsize(filename)
+    logging.info(f"send_vid: uploading {filename} ({file_size / 1048576:.2f} MB)")
+    if file_size == 0:
+        logging.error("send_vid: zero-byte file, aborting upload")
+        os.remove(filename)
+        try:
+            await prog.edit_text(f"⚠️ File empty hai: {name}")
+        except Exception:
+            pass
+        return
+
+    thumb_path = f"{filename}.jpg"
+    try:
+        subprocess.run(
+            f'ffmpeg -i "{filename}" -ss 00:00:12 -vframes 1 "{thumb_path}"',
+            shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        logging.exception("ffmpeg thumbnail failed")
+
+    reply = prog
+    try:
+        await reply.edit_text(
+            f"📤 Uploading » {name}\n"
+            f"📦 Size: {file_size / 1048576:.2f} MB"
+        )
+    except Exception:
+        reply = await m.reply_text(f"📤 Uploading » {name}")
 
     if thumb and thumb != "no" and os.path.exists(thumb):
         thumbnail = thumb
@@ -294,43 +301,42 @@ async def send_vid(bot: Client, m: Message, cc, filename, thumb, name, prog):
     else:
         thumbnail = None
 
-    dur = int(duration(filename))
+    try:
+        dur = int(duration(filename))
+    except Exception:
+        dur = 0
+
     start_time = time.time()
 
     try:
         await m.reply_video(
-            filename,
-            caption=cc,
-            supports_streaming=True,
-            height=720,
-            width=1280,
-            thumb=thumbnail,
-            duration=dur,
-            progress=progress_bar,
-            progress_args=(reply, start_time),
+            filename, caption=cc, supports_streaming=True,
+            height=720, width=1280,
+            thumb=thumbnail, duration=dur,
+            progress=progress_bar, progress_args=(reply, start_time),
         )
-    except Exception:
-        logging.exception("Video upload failed, trying as document")
+        logging.info(f"send_vid: video upload success: {filename}")
+    except Exception as e:
+        logging.exception(f"send_vid: reply_video failed: {e}")
         try:
             await m.reply_document(
-                filename,
-                caption=cc,
-                progress=progress_bar,
-                progress_args=(reply, start_time),
+                filename, caption=cc,
+                progress=progress_bar, progress_args=(reply, start_time),
             )
-        except Exception:
-            logging.exception("Document fallback also failed")
+            logging.info(f"send_vid: document fallback success: {filename}")
+        except Exception as e2:
+            logging.exception(f"send_vid: document fallback also failed: {e2}")
+            try:
+                await reply.edit_text(f"⚠️ Upload fail ho gaya: {name}\nError: {type(e2).__name__}")
+            except Exception:
+                pass
 
-    if os.path.exists(filename):
+    for path in (filename, thumb_path):
         try:
-            os.remove(filename)
+            if os.path.exists(path):
+                os.remove(path)
         except OSError:
-            pass
-    if os.path.exists(thumb_path):
-        try:
-            os.remove(thumb_path)
-        except OSError:
-            pass
+            logging.exception(f"send_vid: cleanup failed: {path}")
     try:
         await reply.delete(True)
     except Exception:
@@ -338,7 +344,7 @@ async def send_vid(bot: Client, m: Message, cc, filename, thumb, name, prog):
 
 
 async def download_and_send_video(url, name, chat_id, bot, log_channel_id, accept_logs, caption, m):
-    """Legacy helper — downloads via aiohttp and sends to chat. Kept for compatibility."""
+    """Legacy helper — kept for compatibility."""
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url) as response:
