@@ -75,6 +75,31 @@ _PDF_HEADERS = {
 }
 
 
+def _aria_pdf_sync(u):
+    """Fallback: aria2c (already in the Docker image) with browser headers + referer."""
+    path = f"/tmp/_pdf_{abs(hash(u))}.pdf"
+    parts = urllib.parse.urlparse(u)
+    referer = f"{parts.scheme}://{parts.netloc}/"
+    try:
+        r = subprocess.run(
+            ["aria2c", "-x", "4", "-s", "4", "--allow-overwrite=true", "--timeout=60", "--max-tries=3",
+             "-d", "/tmp", "-o", os.path.basename(path),
+             "--user-agent", _PDF_HEADERS["User-Agent"], "--referer", referer, u],
+            capture_output=True, timeout=180)
+        if r.returncode == 0 and os.path.isfile(path):
+            with open(path, "rb") as f:
+                data = f.read()
+            if b"%PDF" in data[:1024]:
+                return data, ""
+            return None, "aria2c ko PDF ki jagah koi aur file mili"
+        return None, f"aria2c exit {r.returncode}"
+    except Exception as e:
+        return None, _short_error(e)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
 def _fetch_pdf_sync(u):
     """Blocking PDF fetch (run in a thread). Returns (bytes|None, reason)."""
     reason = "no response"
@@ -82,16 +107,25 @@ def _fetch_pdf_sync(u):
     for getter in (lambda: scraper.get(u, headers=_PDF_HEADERS, timeout=60),
                    lambda: requests.get(u, headers=_PDF_HEADERS, timeout=60)):
         try:
-            r = getter()
-            if r.status_code != 200:
-                reason = f"HTTP {r.status_code}"
-            elif b"%PDF" not in r.content[:1024]:
-                reason = "server ne PDF ki jagah HTML/other file di (link expire ya blocked)"
-            else:
+            for _ in range(3):
+                r = getter()
+                if r.status_code == 202:      # "accepted/processing" or a bot-check page: wait and retry
+                    reason = "HTTP 202 (site bot-check/processing)"
+                    time.sleep(3)
+                    continue
+                break
+            if r.status_code == 200 and b"%PDF" in r.content[:1024]:
                 return r.content, ""
+            if r.status_code == 200:
+                reason = "server ne PDF ki jagah HTML/other file di (link expire ya blocked)"
+            elif r.status_code != 202:
+                reason = f"HTTP {r.status_code}"
         except Exception as e:
             reason = _short_error(e)
-    return None, reason
+    data, why = _aria_pdf_sync(u)
+    if data:
+        return data, ""
+    return None, f"{reason}; aria2c: {why}"
 
 
 async def run_shell(command):
