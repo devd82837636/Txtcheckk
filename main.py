@@ -26,6 +26,11 @@ from pyrogram.errors.exceptions.bad_request_400 import StickerEmojiInvalid
 from pyrogram.types.messages_and_media import message
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+# Create one event loop BEFORE the Client so Pyrogram and main() share it.
+# (Otherwise handlers are attached to a loop that never runs and the bot stays silent.)
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 # Initialize the bot
 bot = Client(
     "bot",
@@ -1714,7 +1719,7 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        loop.run_until_complete(main())
     except KeyboardInterrupt:
         print("Shutting down")
 
