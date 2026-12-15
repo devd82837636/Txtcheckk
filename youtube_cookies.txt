@@ -1,0 +1,2 @@
+# Netscape HTTP Cookie File
+# Add your own fresh YouTube cookies here only if authenticated downloads are needed.
