@@ -5,6 +5,7 @@ import datetime
 import asyncio
 import logging
 import subprocess
+import signal
 import requests
 import aiohttp
 import aiofiles
@@ -207,38 +208,54 @@ def save_to_file(video_links, channel_name):
     return filename
 
 
-async def download_video(url, cmd, name):
-    """Download via yt-dlp + aria2c. Retries on failure. Returns file path."""
-    global failed_counter
-    download_cmd = (
-        f'{cmd} -R 25 --fragment-retries 25 '
-        f'--external-downloader aria2c '
-        f'--downloader-args "aria2c: -x 16 -j 32" '
-        f'--socket-timeout 50'
+async def _run_capture(command):
+    """Run a shell command WITHOUT blocking the event loop. Returns (returncode, stderr_tail)."""
+    process = await asyncio.create_subprocess_shell(
+        command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
-    print(download_cmd)
-    logging.info(download_cmd)
-    result = subprocess.run(download_cmd, shell=True)
+    try:
+        stdout, stderr = await process.communicate()
+    except asyncio.CancelledError:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except (ProcessLookupError, asyncio.TimeoutError):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise
+    tail = (stderr or b"").decode("utf-8", "replace")[-800:]
+    return process.returncode, tail
 
-    if result.returncode != 0 and failed_counter < MAX_RETRIES:
-        failed_counter += 1
-        await asyncio.sleep(5)
-        return await download_video(url, cmd, name)
 
-    failed_counter = 0
-
-    # Try common output extensions
-    for ext in ["", ".webm", ".mkv", ".mp4", ".mp4.webm"]:
-        candidate = f"{name}{ext}" if ext else name
-        if os.path.isfile(candidate):
-            return candidate
+async def download_video(url, cmd, name):
+    """Download via yt-dlp (aria2c first, plain yt-dlp as fallback). Raises with the real error."""
+    base_cmd = f'{cmd} -R 25 --fragment-retries 25 --socket-timeout 50'
+    attempts = [
+        base_cmd + ' --external-downloader aria2c --downloader-args "aria2c: -x 8 -j 8"',
+        base_cmd,
+    ]
+    last_err = ""
+    for command in attempts:
+        logging.info("Starting media download: %s", command)
+        code, tail = await _run_capture(command)
+        if code == 0:
+            break
+        last_err = tail
+        logging.error("Downloader exited with code %s: %s", code, tail)
+    else:
+        raise RuntimeError(last_err.strip().splitlines()[-1] if last_err.strip() else "downloader failed")
 
     base = name.split(".")[0]
-    for ext in [".mkv", ".mp4", ".webm"]:
-        if os.path.isfile(f"{base}{ext}"):
-            return f"{base}{ext}"
-
-    return f"{name}.mp4"
+    for candidate in (name, f"{name}.mp4", f"{name}.mkv", f"{name}.webm", f"{name}.mp4.webm",
+                      f"{base}.mkv", f"{base}.mp4", f"{base}.webm"):
+        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            return candidate
+    raise FileNotFoundError(f"Download finished but output file not found for: {name}")
 
 
 async def send_doc(bot: Client, m: Message, cc, ka, cc1, prog, count, name):
@@ -262,12 +279,7 @@ async def send_doc(bot: Client, m: Message, cc, ka, cc1, prog, count, name):
 async def send_vid(bot: Client, m: Message, cc, filename, thumb, name, prog):
     """Generate thumbnail, upload video, cleanup."""
     thumb_path = f"{filename}.jpg"
-    subprocess.run(
-        f'ffmpeg -i "{filename}" -ss 00:00:12 -vframes 1 "{thumb_path}"',
-        shell=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    await _run_capture(f'ffmpeg -y -i "{filename}" -ss 00:00:12 -vframes 1 "{thumb_path}"')
     try:
         await prog.delete(True)
     except Exception:

@@ -63,6 +63,37 @@ CLASSPLUS_TOKEN_DEFAULT = os.getenv("CLASSPLUS_TOKEN", "")
 BCOV_AUTH_DEFAULT = os.getenv("BCOV_AUTH", "")
 
 
+def _short_error(exc):
+    text = f"{type(exc).__name__}: {exc}"
+    return text.replace("`", "'").replace("*", "").replace("_", " ")[:300]
+
+
+_PDF_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+    "Accept": "application/pdf,*/*",
+}
+
+
+def _fetch_pdf_sync(u):
+    """Blocking PDF fetch (run in a thread). Returns (bytes|None, reason)."""
+    reason = "no response"
+    scraper = cloudscraper.create_scraper()
+    for getter in (lambda: scraper.get(u, headers=_PDF_HEADERS, timeout=60),
+                   lambda: requests.get(u, headers=_PDF_HEADERS, timeout=60)):
+        try:
+            r = getter()
+            if r.status_code != 200:
+                reason = f"HTTP {r.status_code}"
+            elif b"%PDF" not in r.content[:1024]:
+                reason = "server ne PDF ki jagah HTML/other file di (link expire ya blocked)"
+            else:
+                return r.content, ""
+        except Exception as e:
+            reason = _short_error(e)
+    return None, reason
+
+
 async def run_shell(command):
     process = await asyncio.create_subprocess_shell(command, start_new_session=True)
     try:
@@ -652,6 +683,7 @@ async def run_txt_workflow(bot: Client, m: Message, mode: str):
                             .replace("/view?usp=sharing", ""))
         name1 = sanitize_name(title_raw)
         name = f"{str(count).zfill(3)}) {name1}"
+        orig_url = url
 
         try:
             url = await transform_url(url, quality, res_label, pw_token, cfg)
@@ -678,20 +710,25 @@ async def run_txt_workflow(bot: Client, m: Message, mode: str):
                 await asyncio.sleep(1)
 
             elif ".pdf" in url:
-                url_enc = url.replace(" ", "%20")
-                scraper = cloudscraper.create_scraper()
-                response = scraper.get(url_enc, timeout=60)
-                if response.status_code == 200:
+                tries = [url.replace(" ", "%20")]
+                if orig_url != url and ".pdf" in orig_url:
+                    tries.append(orig_url.replace(" ", "%20"))
+                content, reason = None, "unknown"
+                for u in tries:
+                    content, reason = await asyncio.to_thread(_fetch_pdf_sync, u)
+                    if content:
+                        break
+                if content:
                     pdf_path = f"{name}.pdf"
                     with open(pdf_path, "wb") as f:
-                        f.write(response.content)
-                    await asyncio.sleep(2)
+                        f.write(content)
                     await bot.send_document(chat_id=m.chat.id, document=pdf_path, caption=cc1)
                     if os.path.exists(pdf_path):
                         os.remove(pdf_path)
                     count += 1
                 else:
-                    await m.reply_text(f"PDF failed: {response.status_code}")
+                    await m.reply_text(f"PDF failed » {name}\nReason: {reason}\nURL: `{tries[0][:200]}`")
+                    count += 1
 
             elif ".zip" in url:
                 await bot.send_photo(chat_id=m.chat.id, photo=appxzip, caption=f"**ZIP:**\n`{url}`")
@@ -743,9 +780,10 @@ async def run_txt_workflow(bot: Client, m: Message, mode: str):
             await m.reply_text(f"FloodWait: {e.value}s")
             await asyncio.sleep(e.value)
             continue
-        except Exception:
+        except Exception as e:
             logging.exception("Download failed for %s", url)
-            await m.reply_text(f"⌘ Downloading interrupted\n⌘ Name » {name}")
+            await m.reply_text(f"⌘ Downloading interrupted\n⌘ Name » {name}\n⌘ Error » `{_short_error(e)}`")
+            count += 1
             continue
 
     await m.reply_text("🔰 Done 🔰")
