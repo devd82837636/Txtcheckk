@@ -64,6 +64,20 @@ async def stop_bot():
     if getattr(bot, "is_connected", False):
         await bot.stop()
 
+
+# Temporary diagnostics: confirm which Telegram bot token is configured and
+# whether Telegram updates are reaching this process. Message contents are not logged.
+@bot.on_message(filters.incoming, group=1)
+async def log_incoming_message(client: Client, message: Message):
+    print(
+        "Telegram update received: "
+        f"type={message.chat.type if message.chat else 'unknown'}, "
+        f"chat_id={message.chat.id if message.chat else 'unknown'}, "
+        f"message_id={message.id}",
+        flush=True,
+    )
+
+
 class Data:
     START = (
         "🌟 Welcome {0}! 🌟\n\n"
@@ -1685,6 +1699,12 @@ async def main():
 
         await start_bot()
         bot_started = True
+        me = await bot.get_me()
+        print(
+            f"Connected Telegram bot: @{me.username or 'no-username'} "
+            f"(id={me.id})",
+            flush=True,
+        )
         await asyncio.Event().wait()
     finally:
         if bot_started:
