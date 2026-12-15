@@ -18,7 +18,6 @@ import core as helper
 from utils import progress_bar
 from vars import API_ID, API_HASH, BOT_TOKEN
 from aiohttp import ClientSession
-from pyromod import listen
 from subprocess import getstatusoutput
 from pytube import YouTube
 from aiohttp import web
@@ -34,6 +33,10 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 # (Otherwise handlers are attached to a loop that never runs and the bot stays silent.)
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
+
+# pyromod 1.5 captures asyncio.get_event_loop() at import time.
+# Import it only after installing the exact loop used by Pyrogram handlers.
+from pyromod import listen  # noqa: F401
 
 # Initialize the bot
 bot = Client(
