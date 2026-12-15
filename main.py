@@ -4,6 +4,10 @@ import sys
 import json
 import time
 import asyncio
+import logging
+import functools
+import signal
+from datetime import datetime, timezone
 import requests
 import subprocess
 import urllib.parse
@@ -20,7 +24,7 @@ from pytube import YouTube
 from aiohttp import web
 import yt_dlp
 from pyrogram import Client, filters
-from pyrogram.types import Message
+from pyrogram.types import Message, BotCommand
 from pyrogram.errors import FloodWait
 from pyrogram.errors.exceptions.bad_request_400 import StickerEmojiInvalid
 from pyrogram.types.messages_and_media import message
@@ -47,6 +51,162 @@ CHANNEL_ID = "-1002607772171"##change it with your channel 🆔
 
 cookies_file_path = os.getenv("COOKIES_FILE_PATH", "youtube_cookies.txt")
 
+# Optional administration and deployment-announcement settings.
+ADMIN_IDS = set()
+for _admin_id in os.getenv("ADMIN_IDS", "").replace(";", ",").split(","):
+    _admin_id = _admin_id.strip()
+    if _admin_id:
+        try:
+            ADMIN_IDS.add(int(_admin_id))
+        except ValueError:
+            logging.warning("Ignoring invalid ADMIN_IDS entry: %r", _admin_id)
+UPDATE_CHAT_ID = os.getenv("UPDATE_CHAT_ID", "").strip()
+DEPLOY_VERSION = (os.getenv("DEPLOY_VERSION") or os.getenv("RENDER_GIT_COMMIT") or "").strip()
+BOT_STARTED_AT = time.monotonic()
+ACTIVE_TASKS = {}
+
+
+async def run_shell(command):
+    """Run a shell downloader without blocking the event loop; cancel its process group on /stop."""
+    process = await asyncio.create_subprocess_shell(
+        command,
+        start_new_session=True,
+    )
+    try:
+        return await process.wait()
+    except asyncio.CancelledError:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except (ProcessLookupError, asyncio.TimeoutError):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise
+
+
+def _task_key(message):
+    if not message or not message.chat or not message.from_user:
+        return None
+    return (message.chat.id, message.from_user.id)
+
+
+def managed_task(handler):
+    """Track one conversion workflow per user so /stop can cancel it."""
+    @functools.wraps(handler)
+    async def wrapper(client, message, *args, **kwargs):
+        key = _task_key(message)
+        if key is None:
+            return await handler(client, message, *args, **kwargs)
+        current = ACTIVE_TASKS.get(key)
+        if current and not current.done():
+            await message.reply_text(
+                "Aapka ek task already chal raha hai. Pehle /stop bhejkar use cancel karein."
+            )
+            return
+        task = asyncio.current_task()
+        ACTIVE_TASKS[key] = task
+        try:
+            return await handler(client, message, *args, **kwargs)
+        except asyncio.CancelledError:
+            try:
+                await message.reply_text("🛑 Aapka current task stop kar diya gaya.")
+            except Exception:
+                logging.exception("Could not send task-cancel confirmation")
+            raise
+        except Exception:
+            logging.exception("Unhandled error in command %s", handler.__name__)
+            try:
+                await message.reply_text(
+                    "⚠️ Task mein error aa gaya. Thodi der baad dobara try karein."
+                )
+            except Exception:
+                logging.exception("Could not send task-error message")
+        finally:
+            if ACTIVE_TASKS.get(key) is task:
+                ACTIVE_TASKS.pop(key, None)
+    return wrapper
+
+
+def _is_admin(message):
+    return bool(message.from_user and message.from_user.id in ADMIN_IDS)
+
+
+def _deployment_message():
+    version = DEPLOY_VERSION[:12] if DEPLOY_VERSION else "manual"
+    deployed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return (
+        "🚀 **TXT-to-Video Bot Updated!**\n\n"
+        f"✅ New version is live.\n"
+        f"🔖 Version: `{version}`\n"
+        f"🕒 Deployed: `{deployed_at}`\n\n"
+        "Use /help to see available commands."
+    )
+
+
+def cleanup_stale_temp_files(max_age_hours=24):
+    """Remove only old generated media files from the app directory."""
+    import glob
+    cutoff = time.time() - (max_age_hours * 3600)
+    extensions = (".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".pdf", ".jpg", ".jpeg", ".png", ".part", ".ytdl")
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    removed = 0
+    for path in glob.glob(os.path.join(base_dir, "*")):
+        if not os.path.isfile(path) or not path.lower().endswith(extensions):
+            continue
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            logging.exception("Could not clean stale temporary file %s", path)
+    if removed:
+        print(f"Cleaned {removed} stale temporary media file(s).", flush=True)
+
+
+async def notify_deployment(client):
+    """Notify configured admin/update chat once for each deployment commit."""
+    if not DEPLOY_VERSION:
+        print("Auto-update notice skipped: set DEPLOY_VERSION or use Render Git deploy.", flush=True)
+        return
+    targets = set(ADMIN_IDS)
+    if UPDATE_CHAT_ID:
+        try:
+            targets.add(int(UPDATE_CHAT_ID))
+        except ValueError:
+            logging.warning("UPDATE_CHAT_ID must be a numeric Telegram chat ID")
+    if not targets:
+        print("Auto-update notice skipped: configure ADMIN_IDS or UPDATE_CHAT_ID.", flush=True)
+        return
+
+    marker_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".last_deploy_notice")
+    try:
+        with open(marker_path, "r", encoding="utf-8") as marker:
+            previous = marker.read().strip()
+    except OSError:
+        previous = ""
+    if previous == DEPLOY_VERSION:
+        print("Deployment notice already sent for this version.", flush=True)
+        return
+
+    sent_any = False
+    all_sent = True
+    for target in targets:
+        try:
+            await client.send_message(target, _deployment_message())
+            sent_any = True
+        except Exception:
+            all_sent = False
+            logging.exception("Could not send deployment notice to chat %s", target)
+    if sent_any and all_sent:
+        try:
+            with open(marker_path, "w", encoding="utf-8") as marker:
+                marker.write(DEPLOY_VERSION)
+        except OSError:
+            logging.exception("Could not save deployment notice marker")
+
+
 # HTTP health server (Render Web Service requires a bound public port).
 PORT = int(os.environ.get("PORT", "8080"))
 routes = web.RouteTableDef()
@@ -68,6 +228,29 @@ async def start_bot():
 async def stop_bot():
     if getattr(bot, "is_connected", False):
         await bot.stop()
+
+
+async def sync_bot_commands():
+    """Publish the supported commands in Telegram's command menu."""
+    commands = [
+        BotCommand("start", "Start the bot"),
+        BotCommand("help", "Show all commands and usage"),
+        BotCommand("status", "Show uptime and active tasks"),
+        BotCommand("upload", "Upload a TXT file and convert"),
+        BotCommand("king", "TXT upload workflow"),
+        BotCommand("bravo", "Run Bravo conversion mode"),
+        BotCommand("spidy", "Run Spidy conversion mode"),
+        BotCommand("advance", "Run Advanced conversion mode"),
+        BotCommand("alpha", "Run Alpha conversion mode"),
+        BotCommand("stop", "Stop your current task"),
+        BotCommand("cancel", "Cancel your current task"),
+        BotCommand("update", "Admin: announce the latest deployment"),
+    ]
+    try:
+        await bot.set_bot_commands(commands)
+        print("Telegram command menu synchronized.", flush=True)
+    except Exception:
+        logging.exception("Could not synchronize Telegram command menu")
 
 
 # Temporary diagnostics: confirm which Telegram bot token is configured and
@@ -130,16 +313,68 @@ async def start(client: Client, msg: Message):
         Data.START.format(msg.from_user.mention) +
         "Checking status Ok... Command Nhi Bataunga **Bot Made BY 🅂🄿🄸🄳🅈™👨🏻‍💻**🔍\n\n"
         "Progress:[🟩🟩🟩🟩🟩🟩🟩🟩🟩] 100%\n\n"
+        "Use /help to see all available commands."
     )
 
-@bot.on_message(filters.command(["stop"]) )
-async def restart_handler(_, m):
-    await m.delete()
-    await m.reply_text("**STOPPED**🛑", True)
-    os.execl(sys.executable, sys.executable, *sys.argv)
+@bot.on_message(filters.command(["stop", "cancel"]))
+async def stop_handler(_, m: Message):
+    key = _task_key(m)
+    task = ACTIVE_TASKS.get(key) if key else None
+    if task and task is not asyncio.current_task() and not task.done():
+        task.cancel()
+        await m.reply_text("🛑 Stop request received. Current task is being cancelled...")
+    else:
+        await m.reply_text("Abhi aapka koi active conversion task nahi chal raha hai.")
+
+
+@bot.on_message(filters.command(["help", "commands"]))
+async def help_handler(_, m: Message):
+    await m.reply_text(
+        "**📚 TXT-to-Video Bot Commands**\n\n"
+        "`/start` - Bot start / welcome\n"
+        "`/help` - Commands ki list\n"
+        "`/status` - Bot uptime aur active tasks\n"
+        "`/upload` or `/king` - TXT upload workflow\n"
+        "`/bravo` - Bravo conversion mode\n"
+        "`/spidy` - Spidy conversion mode\n"
+        "`/advance` - Advanced conversion mode\n"
+        "`/alpha` - Alpha conversion mode\n"
+        "`/stop` or `/cancel` - Apna current task stop karein\n"
+        "`/update` - Admin-only deployment announcement\n\n"
+        "TXT file bhejne ke baad bot ke instructions follow karein."
+    )
+
+
+@bot.on_message(filters.command("status"))
+async def status_handler(_, m: Message):
+    uptime = int(time.monotonic() - BOT_STARTED_AT)
+    hours, remainder = divmod(uptime, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    active = sum(1 for task in ACTIVE_TASKS.values() if task and not task.done())
+    await m.reply_text(
+        "**🟢 Bot Status: Online**\n\n"
+        f"⏱ Uptime: `{hours}h {minutes}m {seconds}s`\n"
+        f"⚙️ Active conversion tasks: `{active}`\n"
+        f"🌐 Health endpoint: `/health` (port {PORT})"
+    )
+
+
+@bot.on_message(filters.command("update"))
+async def update_handler(client: Client, m: Message):
+    if not _is_admin(m):
+        await m.reply_text("⛔ Ye command sirf bot admin use kar sakta hai.")
+        return
+    target = UPDATE_CHAT_ID or str(m.chat.id)
+    try:
+        await client.send_message(int(target), _deployment_message())
+        await m.reply_text("✅ Update announcement bhej diya gaya.")
+    except Exception as exc:
+        logging.exception("Manual update announcement failed")
+        await m.reply_text(f"⚠️ Update message nahi bheja ja saka: `{type(exc).__name__}`")
 
 
 @bot.on_message(filters.command(["king","upload"]) )
+@managed_task
 async def txt_handler(bot: Client, m: Message):
     await m.delete()
     
@@ -429,10 +664,10 @@ async def txt_handler(bot: Client, m: Message):
                         copy = await bot.send_document(chat_id=m.chat.id,document=ka, caption=cc1)
                         count+=1
                         os.remove(ka)
-                        time.sleep(1)
+                        await asyncio.sleep(1)
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
@@ -465,7 +700,7 @@ async def txt_handler(bot: Client, m: Message):
 
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif "*--appx-pdf" in url or "*--appx-pdf?key=" in url:
@@ -489,7 +724,7 @@ async def txt_handler(bot: Client, m: Message):
                         # Download PDF
                         cmd = f'yt-dlp -o "{name}.pdf" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                 
                         pdf_path = f'{name}.pdf'
                 
@@ -534,7 +769,7 @@ async def txt_handler(bot: Client, m: Message):
                         if 'pdf_path' in locals() and os.path.exists(pdf_path):
                             os.remove(pdf_path)
                             print("Temporary PDF file removed")
-                        time.sleep(5)
+                        await asyncio.sleep(5)
                         
                 elif "zip" in url:
                     try:
@@ -542,7 +777,7 @@ async def txt_handler(bot: Client, m: Message):
                         count +=1
                     except Exception as e:
                         await m.reply_text(str(e))    
-                        time.sleep(1)    
+                        await asyncio.sleep(1)    
                         continue
                         
                 elif "youtu" in url:
@@ -551,7 +786,7 @@ async def txt_handler(bot: Client, m: Message):
                         count +=1
                     except Exception as e:
                         await m.reply_text(str(e))    
-                        time.sleep(1)    
+                        await asyncio.sleep(1)    
                         continue
 
                 elif "media-cdn.classplusapp.com/drm/" in url:
@@ -560,36 +795,36 @@ async def txt_handler(bot: Client, m: Message):
                         count +=1
                     except Exception as e:
                         await m.reply_text(str(e))    
-                        time.sleep(1)    
+                        await asyncio.sleep(1)    
                         continue
                 elif any(ext in url for ext in [".jpg", ".jpeg", ".png"]):
                     try:
                         ext = url.split('.')[-1]
                         cmd = f'yt-dlp -o "{name1}.{ext}" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                         cc3 = f'**🖼️ IMG_ID: {str(count).zfill(3)}.\n\n📝 Title: {name1} {my_name}.{ext}\n\n📚 Batch Name: {b_name}\n\n📥 Extracted By : {CR}\n\n**━━━━━✦{my_name}✦━━━━━**'
                         await bot.send_document(chat_id=m.chat.id, document=f'{name}.{ext}', caption=cc3)
                         count += 1
                         os.remove(f'{name}.{ext}')
-                        time.sleep(3)
+                        await asyncio.sleep(3)
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
                 elif any(ext in url for ext in [".mp3", ".wav", ".m4a"]):
                     try:
                         ext = url.split('.')[-1]
                         cmd = f'yt-dlp -x --audio-format {ext} -o "{name}.{ext}" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                         cc2 = f'**🎵 MP3_ID: {str(count).zfill(3)}.\n\n📝 Title: {name1} {my_name}.{ext}\n\n📚 Batch Name: {b_name}\n\n📥 Extracted By : {CR}\n\n**━━━━━✦{my_name}✦━━━━━**'
                         await bot.send_document(chat_id=m.chat.id, document=f'{name}.{ext}', caption=cc2)
                         count += 1
                         os.remove(f'{name}.{ext}')
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
                 
                 elif ".ws" in url:
@@ -601,42 +836,42 @@ async def txt_handler(bot: Client, m: Message):
                         # Clean up files
                         os.remove(html_filename)              
                         count += 1
-                        time.sleep(3)
+                        await asyncio.sleep(3)
                     except Exception as e:
                         await m.reply_text(str(e))
-                        time.sleep(5)
+                        await asyncio.sleep(5)
                         continue
 
                 elif any(ext in url for ext in [".jpg", ".jpeg", ".png"]):
                     try:
-                        ext = url.split('.')[-1]; cmd = f'yt-dlp -o "{name1}.{ext}" "{url}"'; download_cmd = f"{cmd} -R 25 --fragment-retries 25"; os.system(download_cmd); cc3 = f'**🖼️ IMG_ID: {str(count).zfill(3)}.\n\n📝 Title: {name1} {my_name}.{ext}\n\n📚 Batch Name: {b_name}\n\n📥 Extracted By : {CR}\n\n**━━━━━✦{my_name}✦━━━━━**'; await bot.send_document(chat_id=m.chat.id, document=f'{name}.{ext}', caption=cc3); count += 1; os.remove(f'{name}.{ext}'); time.sleep(3)
-                    except FloodWait as e: await m.reply_text(str(e)); time.sleep(e.x); continue
+                        ext = url.split('.')[-1]; cmd = f'yt-dlp -o "{name1}.{ext}" "{url}"'; download_cmd = f"{cmd} -R 25 --fragment-retries 25"; await run_shell(download_cmd); cc3 = f'**🖼️ IMG_ID: {str(count).zfill(3)}.\n\n📝 Title: {name1} {my_name}.{ext}\n\n📚 Batch Name: {b_name}\n\n📥 Extracted By : {CR}\n\n**━━━━━✦{my_name}✦━━━━━**'; await bot.send_document(chat_id=m.chat.id, document=f'{name}.{ext}', caption=cc3); count += 1; os.remove(f'{name}.{ext}'); await asyncio.sleep(3)
+                    except FloodWait as e: await m.reply_text(str(e)); await asyncio.sleep(e.x); continue
                         
                 elif ".pdf" in url:
                   
                     try:                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                         cmd = f'yt-dlp -o "{name}.pdf" "{url}"'                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
-                        os.system(download_cmd)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+                        await run_shell(download_cmd)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                         copy = await bot.send_document(chat_id=m.chat.id, document=f'{name1}.pdf', caption=cc1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                         count +=1                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                         os.remove(f'{name}.pdf')                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                     except FloodWait as e:                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                         await m.reply_text(str(e))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
-                        time.sleep(e.x)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+                        await asyncio.sleep(e.x)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
                         continue
                         
                 elif ".pdf" in url:
                     try:
                         cmd = f'yt-dlp -o "{name}.pdf" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                         copy = await bot.send_document(chat_id=m.chat.id, document=f'{name}.pdf', caption=cc1)
                         count += 1
                         os.remove(f'{name}.pdf')
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue                       
                           
                 else:
@@ -647,7 +882,7 @@ async def txt_handler(bot: Client, m: Message):
                     await prog.delete(True)
                     await helper.send_vid(bot, m, cc, filename, thumb, name, prog)
                     count += 1
-                    time.sleep(1)
+                    await asyncio.sleep(1)
 
             except Exception as e:
                 await m.reply_text(
@@ -662,6 +897,7 @@ async def txt_handler(bot: Client, m: Message):
 # Advance
 
 @bot.on_message(filters.command(["bravo"]) )
+@managed_task
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**📁Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
@@ -833,10 +1069,10 @@ async def txt_handler(bot: Client, m: Message):
                         copy = await bot.send_document(chat_id=m.chat.id,document=ka, caption=cc1)
                         count+=1
                         os.remove(ka)
-                        time.sleep(1)
+                        await asyncio.sleep(1)
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
@@ -869,20 +1105,20 @@ async def txt_handler(bot: Client, m: Message):
 
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
                     try:
                         cmd = f'yt-dlp -o "{name}.pdf" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                         copy = await bot.send_document(chat_id=m.chat.id, document=f'{name}.pdf', caption=cc1)
                         count += 1
                         os.remove(f'{name}.pdf')
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue                       
                           
                 else:
@@ -893,7 +1129,7 @@ async def txt_handler(bot: Client, m: Message):
                     await prog.delete(True)
                     await helper.send_vid(bot, m, cc, filename, thumb, name, prog)
                     count += 1
-                    time.sleep(1)
+                    await asyncio.sleep(1)
 
             except Exception as e:
                 await m.reply_text(
@@ -908,6 +1144,7 @@ async def txt_handler(bot: Client, m: Message):
 # Ankitshakya
 
 @bot.on_message(filters.command(["spidy"]))
+@managed_task
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**🔹Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
@@ -1096,10 +1333,10 @@ async def txt_handler(bot: Client, m: Message):
                         copy = await bot.send_document(chat_id=m.chat.id,document=ka, caption=cc1)
                         count+=1
                         os.remove(ka)
-                        time.sleep(1)
+                        await asyncio.sleep(1)
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
@@ -1132,20 +1369,20 @@ async def txt_handler(bot: Client, m: Message):
 
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
                     try:
                         cmd = f'yt-dlp -o "{name}.pdf" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                         copy = await bot.send_document(chat_id=m.chat.id, document=f'{name}.pdf', caption=cc1)
                         count += 1
                         os.remove(f'{name}.pdf')
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue                       
                           
                 else:
@@ -1156,7 +1393,7 @@ async def txt_handler(bot: Client, m: Message):
                     await prog.delete(True)
                     await helper.send_vid(bot, m, cc, filename, thumb, name, prog)
                     count += 1
-                    time.sleep(1)
+                    await asyncio.sleep(1)
 
             except Exception as e:
                 await m.reply_text(
@@ -1172,6 +1409,7 @@ async def txt_handler(bot: Client, m: Message):
 # m3u8
 
 @bot.on_message(filters.command(["advance"]))
+@managed_task
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**🔹Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
@@ -1357,10 +1595,10 @@ async def txt_handler(bot: Client, m: Message):
                         copy = await bot.send_document(chat_id=m.chat.id,document=ka, caption=cc1)
                         count+=1
                         os.remove(ka)
-                        time.sleep(1)
+                        await asyncio.sleep(1)
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
@@ -1393,20 +1631,20 @@ async def txt_handler(bot: Client, m: Message):
 
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
                     try:
                         cmd = f'yt-dlp -o "{name}.pdf" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                         copy = await bot.send_document(chat_id=m.chat.id, document=f'{name}.pdf', caption=cc1)
                         count += 1
                         os.remove(f'{name}.pdf')
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue                       
                           
                 else:
@@ -1417,7 +1655,7 @@ async def txt_handler(bot: Client, m: Message):
                     await prog.delete(True)
                     await helper.send_vid(bot, m, cc, filename, thumb, name, prog)
                     count += 1
-                    time.sleep(1)
+                    await asyncio.sleep(1)
 
             except Exception as e:
                 await m.reply_text(
@@ -1432,6 +1670,7 @@ async def txt_handler(bot: Client, m: Message):
 
 
 @bot.on_message(filters.command(["alpha"]))
+@managed_task
 async def txt_handler(bot: Client, m: Message):
     editable = await m.reply_text(f"**🔹Send me the TXT file and wait.**")
     input: Message = await bot.listen(editable.chat.id)
@@ -1618,10 +1857,10 @@ async def txt_handler(bot: Client, m: Message):
                         copy = await bot.send_document(chat_id=m.chat.id,document=ka, caption=cc1)
                         count+=1
                         os.remove(ka)
-                        time.sleep(1)
+                        await asyncio.sleep(1)
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
@@ -1654,20 +1893,20 @@ async def txt_handler(bot: Client, m: Message):
 
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue
 
                 elif ".pdf" in url:
                     try:
                         cmd = f'yt-dlp -o "{name}.pdf" "{url}"'
                         download_cmd = f"{cmd} -R 25 --fragment-retries 25"
-                        os.system(download_cmd)
+                        await run_shell(download_cmd)
                         copy = await bot.send_document(chat_id=m.chat.id, document=f'{name}.pdf', caption=cc1)
                         count += 1
                         os.remove(f'{name}.pdf')
                     except FloodWait as e:
                         await m.reply_text(str(e))
-                        time.sleep(e.x)
+                        await asyncio.sleep(e.x)
                         continue                       
                           
                 else:
@@ -1678,7 +1917,7 @@ async def txt_handler(bot: Client, m: Message):
                     await prog.delete(True)
                     await helper.send_vid(bot, m, cc, filename, thumb, name, prog)
                     count += 1
-                    time.sleep(1)
+                    await asyncio.sleep(1)
 
             except Exception as e:
                 await m.reply_text(
@@ -1692,6 +1931,7 @@ async def txt_handler(bot: Client, m: Message):
     await m.reply_text("✨Thankyou For Choosing")
 
 async def main():
+    cleanup_stale_temp_files()
     app_runner = web.AppRunner(await web_server())
     await app_runner.setup()
     site = web.TCPSite(app_runner, host="0.0.0.0", port=PORT)
@@ -1704,12 +1944,14 @@ async def main():
 
         await start_bot()
         bot_started = True
+        await sync_bot_commands()
         me = await bot.get_me()
         print(
             f"Connected Telegram bot: @{me.username or 'no-username'} "
             f"(id={me.id})",
             flush=True,
         )
+        await notify_deployment(bot)
         await asyncio.Event().wait()
     finally:
         if bot_started:

@@ -18,13 +18,17 @@
 
 ### **Bot Commands**
 ```
-/start       - Run bot
-/stop        - Stop ongoing task
-/upload      - For using in groups
+/start       - Run bot / welcome
+/help        - Show all commands
+/status      - Bot uptime and active tasks
+/stop        - Cancel your current task
+/cancel      - Alias for /stop
+/update      - Admin-only update announcement
+/upload      - TXT upload workflow (also /king)
 /advance     - Advance download
 /spidy       - All types txt
-/alpha       - Much better
-/bravo       - Another one
+/alpha       - Alpha mode
+/bravo       - Bravo mode
 ```
 
 ---
@@ -41,9 +45,14 @@ This repository uses the Dockerfile to run the Telegram bot and HTTP health serv
    - `API_ID` — Telegram API ID (integer)
    - `API_HASH` — Telegram API hash
    - `BOT_TOKEN` — Telegram bot token from BotFather
+   - `ADMIN_IDS` — optional comma-separated Telegram numeric user IDs; required for private auto-deploy notices and `/update`
+   - `UPDATE_CHAT_ID` — optional numeric group/channel/chat ID for deployment announcements (bot must be able to post there)
+   - `DEPLOY_VERSION` — optional deployment version; Render's `RENDER_GIT_COMMIT` is used automatically when available
 6. Leave the Docker start command empty so the Dockerfile's `CMD` runs `python main.py`.
 7. Create the service and wait for the image build and deploy to finish.
 8. Open `https://YOUR-SERVICE.onrender.com/health`; a healthy service returns `{"status":"ok","service":"txt-to-video-bot"}`.
+9. To receive automatic deploy notifications, add your numeric Telegram user ID to `ADMIN_IDS` (start the bot in private once first). Example: `ADMIN_IDS=123456789`. Optionally set `UPDATE_CHAT_ID` to a numeric group/channel ID where the bot can post. The bot sends one notice per deployment version; `/update` lets an admin send the notice manually. `DEPLOY_VERSION` is optional; Render's `RENDER_GIT_COMMIT` is used automatically when available.
+10. On every startup, the bot synchronizes its Telegram command menu. The admin-only `/update` command announces the current deployed version; it does not download or install code by itself. Pushing code to the connected Git repository triggers the Render deployment.
 
 Render supplies `PORT` automatically. Do not set a fixed port. The free web service may spin down when idle; its first request after an idle period can take time to wake it.
 

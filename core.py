@@ -12,6 +12,7 @@ import requests
 import tgcrypto
 import subprocess
 import concurrent.futures
+import signal
 
 from utils import progress_bar
 
@@ -269,11 +270,28 @@ async def download_video(url,cmd, name):
     global failed_counter
     print(download_cmd)
     logging.info(download_cmd)
-    k = subprocess.run(download_cmd, shell=True)
-    if "visionias" in cmd and k.returncode != 0 and failed_counter <= 10:
+    process = await asyncio.create_subprocess_shell(
+        download_cmd,
+        start_new_session=True,
+    )
+    try:
+        await process.wait()
+    except asyncio.CancelledError:
+        # Stop the downloader process group as well as the Telegram task.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except (ProcessLookupError, asyncio.TimeoutError):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise
+    return_code = process.returncode
+    if "visionias" in cmd and return_code != 0 and failed_counter <= 10:
         failed_counter += 1
         await asyncio.sleep(5)
-        await download_video(url, cmd, name)
+        return await download_video(url, cmd, name)
     failed_counter = 0
     try:
         if os.path.isfile(name):
