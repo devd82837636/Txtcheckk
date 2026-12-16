@@ -16,7 +16,7 @@ import yt_dlp
 import cloudscraper
 import m3u8
 import core as helper
-from utils import progress_bar
+from utils import progress_bar, hrb, hrt, safe_edit
 from vars import API_ID, API_HASH, BOT_TOKEN
 from aiohttp import ClientSession
 from subprocess import getstatusoutput
@@ -29,6 +29,7 @@ from pyrogram.errors.exceptions.bad_request_400 import StickerEmojiInvalid
 from pyrogram.types.messages_and_media import message
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+# Pyrogram + handlers + pyromod ek hi event loop use karein
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
@@ -56,9 +57,75 @@ DEPLOY_VERSION = (os.getenv("DEPLOY_VERSION") or os.getenv("RENDER_GIT_COMMIT") 
 BOT_STARTED_AT = time.monotonic()
 ACTIVE_TASKS = {}
 
+# Token defaults — apne existing main.py se values copy karke Render env me daalo.
 PW_TOKEN_DEFAULT = os.getenv("PW_TOKEN", "")
 CLASSPLUS_TOKEN_DEFAULT = os.getenv("CLASSPLUS_TOKEN", "")
 BCOV_AUTH_DEFAULT = os.getenv("BCOV_AUTH", "")
+
+
+def _short_error(exc):
+    text = f"{type(exc).__name__}: {exc}"
+    return text.replace("`", "'").replace("*", "").replace("_", " ")[:300]
+
+
+_PDF_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+    "Accept": "application/pdf,*/*",
+}
+
+
+def _aria_pdf_sync(u):
+    """Fallback: aria2c (already in the Docker image) with browser headers + referer."""
+    path = f"/tmp/_pdf_{abs(hash(u))}.pdf"
+    parts = urllib.parse.urlparse(u)
+    referer = f"{parts.scheme}://{parts.netloc}/"
+    try:
+        r = subprocess.run(
+            ["aria2c", "-x", "4", "-s", "4", "--allow-overwrite=true", "--timeout=60", "--max-tries=3",
+             "-d", "/tmp", "-o", os.path.basename(path),
+             "--user-agent", _PDF_HEADERS["User-Agent"], "--referer", referer, u],
+            capture_output=True, timeout=180)
+        if r.returncode == 0 and os.path.isfile(path):
+            with open(path, "rb") as f:
+                data = f.read()
+            if b"%PDF" in data[:1024]:
+                return data, ""
+            return None, "aria2c ko PDF ki jagah koi aur file mili"
+        return None, f"aria2c exit {r.returncode}"
+    except Exception as e:
+        return None, _short_error(e)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def _fetch_pdf_sync(u):
+    """Blocking PDF fetch (run in a thread). Returns (bytes|None, reason)."""
+    reason = "no response"
+    scraper = cloudscraper.create_scraper()
+    for getter in (lambda: scraper.get(u, headers=_PDF_HEADERS, timeout=60),
+                   lambda: requests.get(u, headers=_PDF_HEADERS, timeout=60)):
+        try:
+            for _ in range(3):
+                r = getter()
+                if r.status_code == 202:      # "accepted/processing" or a bot-check page: wait and retry
+                    reason = "HTTP 202 (site bot-check/processing)"
+                    time.sleep(3)
+                    continue
+                break
+            if r.status_code == 200 and b"%PDF" in r.content[:1024]:
+                return r.content, ""
+            if r.status_code == 200:
+                reason = "server ne PDF ki jagah HTML/other file di (link expire ya blocked)"
+            elif r.status_code != 202:
+                reason = f"HTTP {r.status_code}"
+        except Exception as e:
+            reason = _short_error(e)
+    data, why = _aria_pdf_sync(u)
+    if data:
+        return data, ""
+    return None, f"{reason}; aria2c: {why}"
 
 
 async def run_shell(command):
@@ -194,6 +261,8 @@ async def notify_deployment(client):
             logging.exception("Could not save deployment notice marker")
 
 
+# ---------------- HTTP health server (Render) ----------------
+
 PORT = int(os.environ.get("PORT", "8080"))
 routes = web.RouteTableDef()
 
@@ -324,6 +393,8 @@ async def update_handler(client: Client, m: Message):
         await m.reply_text(f"⚠️ Update message nahi bheja ja saka: `{type(exc).__name__}`")
 
 
+# ---------------- TXT -> Video workflow ----------------
+
 MODE_CONFIG = {
     "upload":  dict(ask_pw=True,  pw_word="not",     pin=True,  caption="simple",
                     mpd_service=None,           m3u8_service=None),
@@ -364,6 +435,7 @@ def parse_txt_lines(path):
 
 async def transform_url(url, quality, res_label, pw_token, cfg):
     """URL transformations. Token-based branches require env tokens."""
+    # VisionIAS — public page se m3u8 playlist URL
     if "visionias" in url:
         headers = {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -433,6 +505,7 @@ async def transform_url(url, quality, res_label, pw_token, cfg):
     elif "appx-transcoded-videos-mcdn.akamai.net.in/videos/bhainskipathshala-data/" in url:
         url = url.replace("https://appx-transcoded-videos-mcdn.akamai.net.in/videos/bhainskipathshala-data/", "")
 
+    # KGS (Khan Global Studies) — URL remapping, no token needed
     if "/do" in url:
         pdf_id = url.split("/")[-1].split(".pdf")[0]
         url = f"https://kgs-v2.akamaized.net/kgs/do/pdfs/{pdf_id}.pdf"
@@ -442,6 +515,7 @@ async def transform_url(url, quality, res_label, pw_token, cfg):
         if len(parts) >= 7:
             url = f"https://kgs-v2.akamaized.net/{parts[3]}/{parts[4]}/{parts[5]}/{parts[6]}"
 
+    # PW / token-based (requires PW_TOKEN)
     if "sec-prod-mediacdn.pw.live" in url and pw_token:
         vid_id = url.split("sec-prod-mediacdn.pw.live/")[1].split("/")[0]
         url = (f"https://pwplayer-0e2dbbdc0989.herokuapp.com/player"
@@ -523,76 +597,6 @@ def build_caption(prefix, count, title, batch, style):
         f"📝 Title: {title}\n"
         f"📚 Batch Name: {batch}"
     )
-
-
-async def _download_and_upload_video(bot, m, url, cmd, name, cc, thumb, quality):
-    """Shows live Downloading status, then uploads with progress bar on same message."""
-    status = await m.reply_text(
-        f"📥 Downloading » {name}\n"
-        f"🎚 Quality: {quality}\n"
-        f"⏱ Elapsed: 0s"
-    )
-    stop_event = asyncio.Event()
-    started = time.monotonic()
-
-    async def refresh():
-        last = -1
-        while not stop_event.is_set():
-            await asyncio.sleep(5)
-            elapsed = int(time.monotonic() - started)
-            if elapsed == last:
-                continue
-            last = elapsed
-            size = 0
-            try:
-                for entry in os.listdir("."):
-                    if entry.startswith(name) and os.path.isfile(entry):
-                        size = max(size, os.path.getsize(entry))
-            except OSError:
-                pass
-            size_text = f"{size / 1048576:.2f} MB" if size else "starting..."
-            try:
-                await status.edit_text(
-                    f"📥 Downloading » {name}\n"
-                    f"🎚 Quality: {quality}\n"
-                    f"⏱ Elapsed: {elapsed}s\n"
-                    f"📦 Size: {size_text}"
-                )
-            except Exception:
-                pass
-
-    watcher = asyncio.create_task(refresh())
-    try:
-        res_file = await helper.download_video(url, cmd, name)
-    except Exception:
-        stop_event.set()
-        watcher.cancel()
-        try:
-            await watcher
-        except asyncio.CancelledError:
-            pass
-        try:
-            await status.edit_text(f"❌ Download failed » {name}")
-        except Exception:
-            pass
-        raise
-    else:
-        stop_event.set()
-        watcher.cancel()
-        try:
-            await watcher
-        except asyncio.CancelledError:
-            pass
-
-    if not res_file or not os.path.isfile(res_file):
-        try:
-            await status.edit_text(f"❌ Download file missing » {name}")
-        except Exception:
-            pass
-        return False
-
-    await helper.send_vid(bot, m, cc, res_file, thumb, name, status)
-    return True
 
 
 async def run_txt_workflow(bot: Client, m: Message, mode: str):
@@ -713,6 +717,7 @@ async def run_txt_workflow(bot: Client, m: Message, mode: str):
                             .replace("/view?usp=sharing", ""))
         name1 = sanitize_name(title_raw)
         name = f"{str(count).zfill(3)}) {name1}"
+        orig_url = url
 
         try:
             url = await transform_url(url, quality, res_label, pw_token, cfg)
@@ -739,52 +744,38 @@ async def run_txt_workflow(bot: Client, m: Message, mode: str):
                 await asyncio.sleep(1)
 
             elif ".pdf" in url:
-                url_enc = url.replace(" ", "%20")
-                pdf_path = f"{name}.pdf"
-                downloaded = False
-
-                try:
-                    scraper = cloudscraper.create_scraper(
-                        enable_stealth=True,
-                        auto_refresh_on_403=True,
-                    )
-                    response = scraper.get(url_enc, timeout=90)
-                    if response.status_code == 200 and len(response.content) > 1000:
-                        with open(pdf_path, "wb") as f:
-                            f.write(response.content)
-                        downloaded = True
-                    else:
-                        logging.warning(f"PDF cloudscraper status={response.status_code} size={len(response.content)}")
-                except Exception as e:
-                    logging.exception(f"PDF cloudscraper exception: {e}")
-
-                if not downloaded:
-                    try:
-                        headers = {
-                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                          "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                          "Chrome/120.0.0.0 Safari/537.36",
-                            "Accept": "application/pdf,*/*",
-                            "Referer": url_enc,
-                        }
-                        r = requests.get(url_enc, headers=headers, timeout=90, allow_redirects=True)
-                        if r.status_code == 200 and len(r.content) > 1000:
-                            with open(pdf_path, "wb") as f:
-                                f.write(r.content)
-                            downloaded = True
-                        else:
-                            logging.warning(f"PDF requests status={r.status_code}")
-                    except Exception as e:
-                        logging.exception(f"PDF requests exception: {e}")
-
-                if downloaded:
-                    await asyncio.sleep(2)
-                    await bot.send_document(chat_id=m.chat.id, document=pdf_path, caption=cc1)
+                tries = [url.replace(" ", "%20")]
+                if orig_url != url and ".pdf" in orig_url:
+                    tries.append(orig_url.replace(" ", "%20"))
+                pst = await m.reply_text(f"📥 Downloading PDF\n📝 {name}")
+                t0 = time.time()
+                content, reason = None, "unknown"
+                for u in tries:
+                    content, reason = await asyncio.to_thread(_fetch_pdf_sync, u)
+                    if content:
+                        break
+                if content:
+                    took = max(time.time() - t0, 0.001)
+                    pdf_path = f"{name}.pdf"
+                    with open(pdf_path, "wb") as f:
+                        f.write(content)
+                    await safe_edit(pst, f"✅ Downloaded PDF\n📝 {name}\n💾 {hrb(len(content))}  •  ⚡ {hrb(len(content) / took)}/s  •  ⏱ {hrt(took, precision=2)}\n⬆️ Uploading...")
+                    await bot.send_document(chat_id=m.chat.id, document=pdf_path, caption=cc1,
+                                            progress=progress_bar, progress_args=(pst, time.time(), name))
                     if os.path.exists(pdf_path):
                         os.remove(pdf_path)
+                    try:
+                        await pst.delete()
+                    except Exception:
+                        pass
                     count += 1
                 else:
-                    await m.reply_text(f"❌ PDF download fail: `{name}`\nURL: `{url[:100]}`")
+                    try:
+                        await pst.delete()
+                    except Exception:
+                        pass
+                    await m.reply_text(f"PDF failed » {name}\nReason: {reason}\nURL: `{tries[0][:200]}`")
+                    count += 1
 
             elif ".zip" in url:
                 await bot.send_photo(chat_id=m.chat.id, photo=appxzip, caption=f"**ZIP:**\n`{url}`")
@@ -826,7 +817,9 @@ async def run_txt_workflow(bot: Client, m: Message, mode: str):
 
             else:
                 cmd = build_cmd(url, name, quality)
-                await _download_and_upload_video(bot, m, url, cmd, name, cc, thumb, quality)
+                prog = await m.reply_text(f"📥 Downloading » `{name}`")
+                res_file = await helper.download_video(url, cmd, name, prog)
+                await helper.send_vid(bot, m, cc, res_file, thumb, name, prog)
                 count += 1
                 await asyncio.sleep(1)
 
@@ -834,9 +827,10 @@ async def run_txt_workflow(bot: Client, m: Message, mode: str):
             await m.reply_text(f"FloodWait: {e.value}s")
             await asyncio.sleep(e.value)
             continue
-        except Exception:
+        except Exception as e:
             logging.exception("Download failed for %s", url)
-            await m.reply_text(f"⌘ Downloading interrupted\n⌘ Name » {name}")
+            await m.reply_text(f"⌘ Downloading interrupted\n⌘ Name » {name}\n⌘ Error » `{_short_error(e)}`")
+            count += 1
             continue
 
     await m.reply_text("🔰 Done 🔰")
