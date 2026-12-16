@@ -325,7 +325,7 @@ async def download_video(url, cmd, name, prog=None):
     """Download via yt-dlp (aria2c first, plain yt-dlp fallback) with a live status message."""
     base_cmd = f'{cmd} -R 25 --fragment-retries 25 --socket-timeout 50 --newline'
     attempts = [
-        base_cmd + ' --external-downloader aria2c --downloader-args "aria2c: -x 8 -j 8"',
+        base_cmd + ' --external-downloader aria2c --downloader-args "aria2c: -x 8 -j 8 --file-allocation=none --summary-interval=2 --console-log-level=notice"',
         base_cmd,
     ]
     state = {"pct": None, "total": None, "done": None, "speed": None, "eta": None}
@@ -333,8 +333,10 @@ async def download_video(url, cmd, name, prog=None):
 
     async def monitor():
         last_bytes, last_t = 0, started
+        first = True
         while True:
-            await asyncio.sleep(3)
+            await asyncio.sleep(1.5 if first else 3)
+            first = False
             now = time.time()
             size = _disk_bytes(name)
             disk_speed = (size - last_bytes) / (now - last_t) if now > last_t else 0
@@ -355,6 +357,9 @@ async def download_video(url, cmd, name, prog=None):
                 eta = hrt((total - done) / speed, precision=2)
             else:
                 eta = "-"
+            if done <= 0 and not speed and pct is None:
+                await safe_edit(prog, f"📥 Downloading\n📝 {name}\n⏳ Link check ho raha hai / download shuru ho raha hai...\n⏱ Elapsed {hrt(now - started, precision=2)}")
+                continue
             lines = ["📥 Downloading", f"📝 {name}"]
             if pct is not None:
                 lines.append(f"{make_bar(pct)}  {pct:.1f}%")
@@ -385,6 +390,10 @@ async def download_video(url, cmd, name, prog=None):
     for candidate in (name, f"{name}.mp4", f"{name}.mkv", f"{name}.webm", f"{name}.mp4.webm",
                       f"{base}.mkv", f"{base}.mp4", f"{base}.webm"):
         if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            if prog is not None:
+                size = os.path.getsize(candidate)
+                took = max(time.time() - started, 0.001)
+                await safe_edit(prog, f"✅ Downloaded\n📝 {name}\n💾 {hrb(size)}  •  ⚡ avg {hrb(size / took)}/s  •  ⏱ {hrt(took, precision=2)}\n⬆️ Uploading shuru ho raha hai...")
             return candidate
     raise FileNotFoundError(f"Download finished but output file not found for: {name}")
 
